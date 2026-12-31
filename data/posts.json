@@ -1,1 +1,793 @@
-[]
+[
+  {
+    "id": "1b6fbe37-9e52-4723-ad06-3828a3b5deb5",
+    "slug": "i-built-my-own-tech-blog-with-github-as-the-database-2026",
+    "title": "I Built My Own Tech Blog (With GitHub as the Database)",
+    "summary": "Where the idea came from At GDG event 2026, I checked out the profile of one of the speakers, Neil Ghosh . That led me to his blog, and one thing stayed with m…",
+    "contentHtml": "<h2>Where the idea came from</h2><p>At GDG event 2026, I checked out the profile of one of the speakers, <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://www.linkedin.com/in/neilghosh/\">Neil Ghosh</a>. That led me to his blog, and one thing stayed with me: instead of relying on an external blogging platform, he had made his own.</p><p>I thought, why don’t I do that too?</p><p>I wanted one place to keep track of what I learn and to express it in my own way. So I started researching, found that GitHub could work as my database, and Soum Blogs began.</p><p>Live here: <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://soum-blog.vercel.app/\">https://soum-blog.vercel.app/</a></p><h2>What I wanted</h2><p>Before thinking about code, I wrote down what would make me actually use it:</p><ul><li><p>Writing should happen in the browser, with a feel close to a Word document.</p></li><li><p>No separate admin dashboard and no user accounts.</p></li><li><p>No paid database to look after.</p></li><li><p>Readers should get a clean page, not a cluttered one.</p></li></ul><p>I used AI tools to help me build it. The part I spent my thinking on was what it should do, how the pieces fit, and which trade-offs I could live with.</p><h2>The tech stack</h2><ul><li><p><strong>Next.js (App Router) + TypeScript:</strong> pages and API routes in one project.</p></li><li><p><strong>Tailwind CSS:</strong> consistent styling from one design file.</p></li><li><p><strong>TipTap:</strong> the editor, with headings, code blocks, tables, callouts and slash commands.</p></li><li><p><strong>GitHub Contents API:</strong> posts and years stored as JSON files.</p></li><li><p><strong>jsDelivr:</strong> serves the images from GitHub.</p></li><li><p><strong>html2pdf.js and docx:</strong> PDF and Word downloads, generated in the browser.</p></li><li><p><strong>next/og:</strong> preview cards when a link is shared.</p></li><li><p><strong>Vercel:</strong> hosting.</p></li></ul><h2>The architecture</h2><img src=\"https://cdn.jsdelivr.net/gh/SoumyaSagarNayak/soum-blog-data@main/images/1798713740873-e42e1d-2.webp\" alt=\"2.png\" title=\"Visitors only read. I can also write, through routes that check my session first. The content lives outside the app, in a separate GitHub repository.\" data-width=\"100%\" data-align=\"center\" data-caption=\"Visitors only read. I can also write, through routes that check my session first. The content lives outside the app, in a separate GitHub repository.\" style=\"width: 100%;\"><h2>GitHub as a database</h2><p>Every publish is a commit. I get version history for free, and because the data repo is separate from the code repo, a new post doesn’t trigger a rebuild of the site.</p><p>The catch: GitHub needs the current file’s SHA to update it. If the file changed in between, the write can fail with a 409 conflict. So the app reads again and retries. Here is a simplified version of the idea:</p><pre><code class=\"language-ts\">async function updateJson&lt;T&gt;(path: string, change: (data: T) =&gt; T) {\n  const url = `https://api.github.com/repos/${process.env.GITHUB_DATA_REPO}/contents/${path}`;\n  const headers = { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` };\n  const branch = process.env.GITHUB_DATA_BRANCH ?? \"main\";\n\n  for (let attempt = 0; attempt &lt; 3; attempt++) {\n    const read = await fetch(`${url}?ref=${branch}`, { headers, cache: \"no-store\" });\n    if (!read.ok) throw new Error(`Read failed: ${read.status}`);\n    const file = await read.json();\n    const data = JSON.parse(Buffer.from(file.content, \"base64\").toString(\"utf8\"));\n\n    const next = JSON.stringify(change(data), null, 2);\n    const write = await fetch(url, {\n      method: \"PUT\",\n      headers,\n      body: JSON.stringify({\n        message: `update ${path}`,\n        content: Buffer.from(next).toString(\"base64\"),\n        sha: file.sha,\n        branch,\n      }),\n    });\n\n    if (write.ok) return;\n    if (write.status !== 409) throw new Error(`Write failed: ${write.status}`);\n  }\n  throw new Error(\"Still conflicting after 3 tries\");\n}</code></pre><p>This suits a one-author blog. It would not suit an app with many people writing at once. It also has a size limit to watch: this way of reading a file works only up to 1 MB, so as posts grow I will need to split them into separate files.</p><h2>Owner mode, without a login system</h2><p>There is no admin page. A keyboard shortcut or a small lock icon opens a passphrase box. The check happens on the server, and a correct passphrase gets a signed, HttpOnly cookie.</p><pre><code class=\"language-ts\">import crypto from \"node:crypto\";\n\nconst hash = (value: string) =&gt; crypto.createHash(\"sha256\").update(value).digest();\n\nexport function isPassphraseValid(input: string) {\n  const secret = process.env.OWNER_PASSPHRASE;\n  if (!secret) return false; // no secret set, so nobody gets in\n  return crypto.timingSafeEqual(hash(input), hash(secret));\n}</code></pre><p>Hiding the buttons is not security. Every route that changes data checks the session again on the server.</p><h2>Publishing and images</h2><img src=\"https://cdn.jsdelivr.net/gh/SoumyaSagarNayak/soum-blog-data@main/images/1798713756945-892595-1.webp\" alt=\"1.png\" data-width=\"100%\" data-align=\"center\" style=\"width: 100%;\"><p>Screenshots can be heavy, so the browser resizes and converts them to WebP before uploading:</p><pre><code class=\"language-ts\">async function toWebP(file: File): Promise&lt;Blob&gt; {\n  const image = await createImageBitmap(file);\n  const scale = Math.min(1, 1400 / image.width);\n  const canvas = document.createElement(\"canvas\");\n  canvas.width = Math.round(image.width * scale);\n  canvas.height = Math.round(image.height * scale);\n  canvas.getContext(\"2d\")!.drawImage(image, 0, 0, canvas.width, canvas.height);\n\n  return new Promise((resolve, reject) =&gt;\n    canvas.toBlob(\n      (blob) =&gt; (blob ? resolve(blob) : reject(new Error(\"Compression failed\"))),\n      \"image/webp\",\n      0.82\n    )\n  );\n}</code></pre><h2>Small decisions that matter to me</h2><ul><li><p>The homepage shows only the 5 latest posts of each year. Click a year to see the full list.</p></li><li><p>Readers can download a post as PDF or Word.</p></li><li><p>Drafts auto-save in the browser, so a closed tab doesn’t cost me my writing.</p></li><li><p>Shared links get their own preview card.</p></li></ul><h2>What I took away</h2><p>You don’t always need a database server to ship something useful. You need to be clear about who writes, who reads, and how big it will get.</p><h2>What’s next</h2><p>I’m going to try to publish one technical blog frequently and stay consistent with my learning. If you have built your own blog, or see something I could do better, I would love to hear it.</p><p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://soum-blog.vercel.app/\">https://soum-blog.vercel.app/</a></p>",
+    "contentJson": {
+      "type": "doc",
+      "content": [
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Where the idea came from"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "At GDG event 2026, I checked out the profile of one of the speakers, "
+            },
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://www.linkedin.com/in/neilghosh/",
+                    "target": "_blank",
+                    "rel": "noopener noreferrer",
+                    "class": null
+                  }
+                }
+              ],
+              "text": "Neil Ghosh"
+            },
+            {
+              "type": "text",
+              "text": ". That led me to his blog, and one thing stayed with me: instead of relying on an external blogging platform, he had made his own."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "I thought, why don’t I do that too?"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "I wanted one place to keep track of what I learn and to express it in my own way. So I started researching, found that GitHub could work as my database, and Soum Blogs began."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Live here: "
+            },
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://soum-blog.vercel.app/",
+                    "target": "_blank",
+                    "rel": "noopener noreferrer",
+                    "class": null
+                  }
+                }
+              ],
+              "text": "https://soum-blog.vercel.app/"
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "What I wanted"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Before thinking about code, I wrote down what would make me actually use it:"
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Writing should happen in the browser, with a feel close to a Word document."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "No separate admin dashboard and no user accounts."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "No paid database to look after."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Readers should get a clean page, not a cluttered one."
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "I used AI tools to help me build it. The part I spent my thinking on was what it should do, how the pieces fit, and which trade-offs I could live with."
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "The tech stack"
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "Next.js (App Router) + TypeScript:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " pages and API routes in one project."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "Tailwind CSS:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " consistent styling from one design file."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "TipTap:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " the editor, with headings, code blocks, tables, callouts and slash commands."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "GitHub Contents API:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " posts and years stored as JSON files."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "jsDelivr:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " serves the images from GitHub."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "html2pdf.js and docx:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " PDF and Word downloads, generated in the browser."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "next/og:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " preview cards when a link is shared."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "marks": [
+                        {
+                          "type": "bold"
+                        }
+                      ],
+                      "text": "Vercel:"
+                    },
+                    {
+                      "type": "text",
+                      "text": " hosting."
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "The architecture"
+            }
+          ]
+        },
+        {
+          "type": "image",
+          "attrs": {
+            "src": "https://cdn.jsdelivr.net/gh/SoumyaSagarNayak/soum-blog-data@main/images/1798713740873-e42e1d-2.webp",
+            "alt": "2.png",
+            "title": null,
+            "width": "100%",
+            "align": "center",
+            "caption": "Visitors only read. I can also write, through routes that check my session first. The content lives outside the app, in a separate GitHub repository."
+          }
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "GitHub as a database"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Every publish is a commit. I get version history for free, and because the data repo is separate from the code repo, a new post doesn’t trigger a rebuild of the site."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "The catch: GitHub needs the current file’s SHA to update it. If the file changed in between, the write can fail with a 409 conflict. So the app reads again and retries. Here is a simplified version of the idea:"
+            }
+          ]
+        },
+        {
+          "type": "codeBlock",
+          "attrs": {
+            "language": "ts"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "async function updateJson<T>(path: string, change: (data: T) => T) {\n  const url = `https://api.github.com/repos/${process.env.GITHUB_DATA_REPO}/contents/${path}`;\n  const headers = { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` };\n  const branch = process.env.GITHUB_DATA_BRANCH ?? \"main\";\n\n  for (let attempt = 0; attempt < 3; attempt++) {\n    const read = await fetch(`${url}?ref=${branch}`, { headers, cache: \"no-store\" });\n    if (!read.ok) throw new Error(`Read failed: ${read.status}`);\n    const file = await read.json();\n    const data = JSON.parse(Buffer.from(file.content, \"base64\").toString(\"utf8\"));\n\n    const next = JSON.stringify(change(data), null, 2);\n    const write = await fetch(url, {\n      method: \"PUT\",\n      headers,\n      body: JSON.stringify({\n        message: `update ${path}`,\n        content: Buffer.from(next).toString(\"base64\"),\n        sha: file.sha,\n        branch,\n      }),\n    });\n\n    if (write.ok) return;\n    if (write.status !== 409) throw new Error(`Write failed: ${write.status}`);\n  }\n  throw new Error(\"Still conflicting after 3 tries\");\n}"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "This suits a one-author blog. It would not suit an app with many people writing at once. It also has a size limit to watch: this way of reading a file works only up to 1 MB, so as posts grow I will need to split them into separate files."
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Owner mode, without a login system"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "There is no admin page. A keyboard shortcut or a small lock icon opens a passphrase box. The check happens on the server, and a correct passphrase gets a signed, HttpOnly cookie."
+            }
+          ]
+        },
+        {
+          "type": "codeBlock",
+          "attrs": {
+            "language": "ts"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "import crypto from \"node:crypto\";\n\nconst hash = (value: string) => crypto.createHash(\"sha256\").update(value).digest();\n\nexport function isPassphraseValid(input: string) {\n  const secret = process.env.OWNER_PASSPHRASE;\n  if (!secret) return false; // no secret set, so nobody gets in\n  return crypto.timingSafeEqual(hash(input), hash(secret));\n}"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Hiding the buttons is not security. Every route that changes data checks the session again on the server."
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Publishing and images"
+            }
+          ]
+        },
+        {
+          "type": "image",
+          "attrs": {
+            "src": "https://cdn.jsdelivr.net/gh/SoumyaSagarNayak/soum-blog-data@main/images/1798713756945-892595-1.webp",
+            "alt": "1.png",
+            "title": null,
+            "width": "100%",
+            "align": "center",
+            "caption": ""
+          }
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Screenshots can be heavy, so the browser resizes and converts them to WebP before uploading:"
+            }
+          ]
+        },
+        {
+          "type": "codeBlock",
+          "attrs": {
+            "language": "ts"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "async function toWebP(file: File): Promise<Blob> {\n  const image = await createImageBitmap(file);\n  const scale = Math.min(1, 1400 / image.width);\n  const canvas = document.createElement(\"canvas\");\n  canvas.width = Math.round(image.width * scale);\n  canvas.height = Math.round(image.height * scale);\n  canvas.getContext(\"2d\")!.drawImage(image, 0, 0, canvas.width, canvas.height);\n\n  return new Promise((resolve, reject) =>\n    canvas.toBlob(\n      (blob) => (blob ? resolve(blob) : reject(new Error(\"Compression failed\"))),\n      \"image/webp\",\n      0.82\n    )\n  );\n}"
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Small decisions that matter to me"
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "The homepage shows only the 5 latest posts of each year. Click a year to see the full list."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Readers can download a post as PDF or Word."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Drafts auto-save in the browser, so a closed tab doesn’t cost me my writing."
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "attrs": {
+                    "textAlign": null
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Shared links get their own preview card."
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "What I took away"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "You don’t always need a database server to ship something useful. You need to be clear about who writes, who reads, and how big it will get."
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": {
+            "textAlign": null,
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "What’s next"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "I’m going to try to publish one technical blog frequently and stay consistent with my learning. If you have built your own blog, or see something I could do better, I would love to hear it."
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "attrs": {
+            "textAlign": null
+          },
+          "content": [
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://soum-blog.vercel.app/",
+                    "target": "_blank",
+                    "rel": "noopener noreferrer",
+                    "class": null
+                  }
+                }
+              ],
+              "text": "https://soum-blog.vercel.app/"
+            }
+          ]
+        }
+      ]
+    },
+    "coverImage": "https://cdn.jsdelivr.net/gh/SoumyaSagarNayak/soum-blog-data@main/images/1798713491076-2c9c01--techh.nin.webp",
+    "publishedDate": "2026-12-12",
+    "year": 2026,
+    "tags": [],
+    "likes": 0,
+    "createdAt": "2026-12-31T10:44:08.727Z",
+    "updatedAt": "2026-12-31T10:44:08.727Z"
+  }
+]
